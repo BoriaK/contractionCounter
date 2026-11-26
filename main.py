@@ -18,6 +18,7 @@ from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.recycleboxlayout import RecycleBoxLayout
 from kivy.uix.recycleview import RecycleView
+from kivy.utils import platform
 
 MIN_INTENSITY = 1
 MAX_INTENSITY = 5
@@ -203,8 +204,38 @@ class ContractionLog:
         self._save()
 
 
+def system_bar_insets():
+    """(top, bottom) height in pixels of the status and navigation bars, or None if not yet known.
+
+    Apps targeting Android 15+ are drawn edge-to-edge, so content must avoid the bars itself.
+    """
+    if platform != "android":
+        return 0, 0
+    try:
+        from jnius import autoclass
+
+        activity = autoclass("org.kivy.android.PythonActivity").mActivity
+        insets = activity.getWindow().getDecorView().getRootWindowInsets()
+        if insets is None:
+            return None
+        bars = insets.getInsets(autoclass("android.view.WindowInsets$Type").systemBars())
+        return bars.top, bars.bottom
+    except Exception:
+        return 0, 0
+
+
 class ContractionApp(App):
     title = "Contraction Timer"
+    BASE_PADDING = dp(12)
+
+    def apply_system_bar_insets(self, *_):
+        insets = system_bar_insets()
+        if insets is None:
+            return  # decor view not attached yet; the interval retries
+        top, bottom = insets
+        pad = self.BASE_PADDING
+        self.root.padding = [pad, pad + top, pad, pad + bottom]
+        self.inset_event.cancel()
 
     def build(self):
         Window.clearcolor = (0.08, 0.08, 0.1, 1)
@@ -214,7 +245,7 @@ class ContractionApp(App):
         self.intensity = MIN_INTENSITY
         self.alert_key = None
 
-        root = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
+        root = BoxLayout(orientation="vertical", padding=self.BASE_PADDING, spacing=dp(10))
 
         # Upper half: timer, start/stop and intensity controls
         controls = BoxLayout(orientation="vertical", size_hint_y=0.5, spacing=dp(10))
@@ -296,6 +327,7 @@ class ContractionApp(App):
         self.refresh_log()
         self.update_assessment(announce=False)
         Clock.schedule_interval(self.tick, 0.2)
+        self.inset_event = Clock.schedule_interval(self.apply_system_bar_insets, 0.1)
         return root
 
     @property
