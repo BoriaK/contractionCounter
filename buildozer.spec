@@ -3,10 +3,11 @@ title = Contraction Timer
 package.name = contractiontimer
 package.domain = org.example
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas
+source.include_exts = py,png,jpg,kv,atlas,txt
 source.exclude_dirs = .venv,bin,.buildozer
 version = 0.1
-requirements = python3,kivy==2.3.1,filetype
+requirements = python3,kivy==2.3.1,filetype,certifi
+android.permissions = INTERNET
 orientation = portrait
 fullscreen = 0
 android.api = 35

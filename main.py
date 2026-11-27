@@ -1,7 +1,13 @@
 import csv
+import json
 import os
+import re
+import ssl
 import statistics
+import threading
 import time
+import urllib.error
+import urllib.request
 from collections import namedtuple
 from datetime import datetime
 
@@ -18,6 +24,7 @@ from kivy.uix.label import Label
 from kivy.uix.popup import Popup
 from kivy.uix.recycleboxlayout import RecycleBoxLayout
 from kivy.uix.recycleview import RecycleView
+from kivy.uix.scrollview import ScrollView
 from kivy.utils import platform
 
 MIN_INTENSITY = 1
@@ -39,6 +46,21 @@ DUR_TRANSITION_S = 60
 SUSTAIN_S = 60 * 60  # the pace must hold for a full hour before heading to the hospital
 RECENT_INTERVALS = 5  # the median of this many latest gaps defines the "current" pace
 MILD_INTENSITY = 2  # frequent contractions at this intensity or below are likely false labor
+
+GEMINI_MODEL = "gemini-3.5-flash"
+GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+GEMINI_TIMEOUT_S = 60
+GEMINI_RETRIES = 4
+KEY_ENV_VAR = "GEMINI_API_KEY"
+KEY_FILE_NAME = "gemini_key.txt"
+GEMINI_SYSTEM_PROMPT = (
+    "You are a supportive assistant reviewing a pregnant woman's contraction log. "
+    "Analyze the pattern (frequency measured start-to-start, duration, intensity on a 1-5 scale, "
+    "and how they are trending) and give brief, practical, plain-language advice. "
+    "You are not a doctor: state that this is informational only, and tell her to contact her "
+    "midwife or hospital if unsure, or right away if her water breaks, there is bleeding, "
+    "the baby moves less, or the pain is severe."
+)
 
 Assessment = namedtuple("Assessment", "key level title message")
 NO_DATA = Assessment(
@@ -204,6 +226,77 @@ class ContractionLog:
         self._save()
 
 
+def load_api_key(folders):
+    """The Gemini key from the environment, else from the first gemini_key.txt found in folders."""
+    key = os.environ.get(KEY_ENV_VAR, "").strip()
+    for folder in folders:
+        if key:
+            break
+        path = os.path.join(folder, KEY_FILE_NAME)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                key = f.read().strip()
+    return key
+
+
+def build_prompt(log, assessment):
+    """The CSV log plus the app's own rule-based assessment, as the question for Gemini."""
+    lines = [",".join(CSV_HEADER)]
+    for (timestamp, duration, intensity), interval in zip(log.entries, log.intervals()):
+        lines.append(
+            f"{timestamp},{duration:.1f},{intensity},{'' if interval is None else f'{interval:.0f}'}"
+        )
+    return (
+        "Here is my contraction log (CSV; interval_seconds is start-to-start):\n"
+        + "\n".join(lines)
+        + f"\n\nThe app's rule-based assessment is: {assessment.title}. {assessment.message}\n\n"
+        "Please analyze the pattern and advise me what to do now."
+    )
+
+
+def ask_gemini(prompt, api_key):
+    """Send the prompt to Gemini and return the reply text. Blocking; run it off the UI thread."""
+    body = json.dumps({
+        "system_instruction": {"parts": [{"text": GEMINI_SYSTEM_PROMPT}]},
+        "contents": [{"parts": [{"text": prompt}]}],
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        GEMINI_URL, data=body,
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+    )
+    try:
+        import certifi  # Android's Python has no system CA bundle
+
+        context = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        context = ssl.create_default_context()
+    for attempt in range(GEMINI_RETRIES):
+        try:
+            with urllib.request.urlopen(request, timeout=GEMINI_TIMEOUT_S, context=context) as resp:
+                data = json.load(resp)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 503) and attempt < GEMINI_RETRIES - 1:
+                time.sleep(2 * (attempt + 1))  # Gemini is intermittently overloaded
+                continue
+            try:
+                detail = json.load(e)["error"]["message"]
+            except Exception:
+                detail = e.reason
+            raise RuntimeError(f"Gemini error {e.code}: {detail}") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise RuntimeError(f"Could not reach Gemini (check your internet connection): {e}") from e
+    try:
+        parts = data["candidates"][0]["content"]["parts"]
+        text = "".join(p.get("text", "") for p in parts).strip()
+        # Kivy labels don't render Markdown, so drop the heading/bold/rule symbols
+        text = re.sub(r"^\s*#+\s*", "", text, flags=re.M)
+        text = re.sub(r"^\s*-{3,}\s*$", "", text, flags=re.M)
+        return text.replace("**", "").replace("* ", "\u2022 ")
+    except (KeyError, IndexError):
+        raise RuntimeError("Gemini returned no answer (the response may have been blocked).")
+
+
 def system_bar_insets():
     """(top, bottom) height in pixels of the status and navigation bars, or None if not yet known.
 
@@ -301,9 +394,12 @@ class ContractionApp(App):
         undo.bind(on_release=self.undo_last)
         clear = Button(text="Clear log", size_hint_x=0.36, font_size=sp(16))
         clear.bind(on_release=self.confirm_clear)
+        ask_ai = Button(text="Ask AI", size_hint_x=0.36, font_size=sp(16))
+        ask_ai.bind(on_release=self.ask_ai)
         header.add_widget(LeftLabel(text="Log", font_size=sp(20), padding=(dp(6), 0)))
         header.add_widget(undo)
         header.add_widget(clear)
+        header.add_widget(ask_ai)
         log_panel.add_widget(header)
 
         columns = BoxLayout(size_hint_y=None, height=dp(28), padding=(dp(6), 0))
@@ -425,6 +521,48 @@ class ContractionApp(App):
         )
         ok.bind(on_release=popup.dismiss)
         popup.open()
+
+    def ask_ai(self, *_):
+        if not self.log.entries:
+            self.show_ai_answer("Log at least one contraction first.")
+            return
+        api_key = load_api_key([os.path.dirname(os.path.abspath(__file__)), self.user_data_dir])
+        if not api_key:
+            self.show_ai_answer(
+                f"No Gemini API key found.\n\nPut your key in a file named {KEY_FILE_NAME} next to "
+                f"the app (or in {self.user_data_dir}), or set the {KEY_ENV_VAR} environment variable."
+            )
+            return
+        prompt = build_prompt(self.log, self.current_result)
+        answer_label = self.show_ai_answer("Asking Gemini...")
+
+        def worker():
+            try:
+                text = ask_gemini(prompt, api_key)
+            except Exception as e:
+                text = str(e)
+            Clock.schedule_once(lambda _dt: setattr(answer_label, "text", text))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def show_ai_answer(self, text):
+        """Open a scrollable popup with the text and return its label so it can be updated."""
+        content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+        scroll = ScrollView()
+        label = Label(text=text, font_size=sp(18), size_hint_y=None, halign="left", valign="top")
+        label.bind(
+            width=lambda _inst, w: setattr(label, "text_size", (w, None)),
+            texture_size=lambda _inst, size: setattr(label, "height", size[1]),
+        )
+        scroll.add_widget(label)
+        content.add_widget(scroll)
+        ok = Button(text="OK", font_size=sp(20), size_hint_y=None, height=dp(48))
+        content.add_widget(ok)
+        popup = Popup(title="Gemini analysis (informational only)", content=content,
+                      size_hint=(0.94, 0.8))
+        ok.bind(on_release=popup.dismiss)
+        popup.open()
+        return label
 
     def tick(self, _dt):
         if self.running:
