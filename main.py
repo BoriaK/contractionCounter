@@ -37,6 +37,7 @@ GREEN = (0.2, 0.7, 0.3, 1)
 YELLOW = (0.95, 0.8, 0.15, 1)
 RED = (0.85, 0.2, 0.2, 1)
 LEVEL_COLORS = {"green": GREEN, "yellow": YELLOW, "red": RED, "none": (0.45, 0.45, 0.5, 1)}
+HEADER_BTN_WIDTH = dp(76)  # fixed so the log-header buttons never shrink below their text
 
 # Labor-stage thresholds (start-to-start frequency, contraction duration), in seconds
 FREQ_ACTIVE_S = 5 * 60
@@ -164,6 +165,19 @@ class LeftLabel(Label):
 
     def _update_text_size(self, *_):
         self.text_size = self.size
+
+
+class WrapButton(Button):
+    """Button whose text is centered and wraps onto a second line instead of overflowing."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("halign", "center")
+        kwargs.setdefault("valign", "middle")
+        super().__init__(**kwargs)
+        self.bind(size=self._update_text_size)
+
+    def _update_text_size(self, *_):
+        self.text_size = (self.width - dp(8), self.height)
 
 
 class LogRow(BoxLayout):
@@ -390,11 +404,11 @@ class ContractionApp(App):
         log_panel.bind(pos=update_panel_graphics, size=update_panel_graphics)
 
         header = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(4))
-        undo = Button(text="Undo last", size_hint_x=0.36, font_size=sp(16))
+        undo = WrapButton(text="Undo last", size_hint_x=None, width=HEADER_BTN_WIDTH, font_size=sp(15))
         undo.bind(on_release=self.undo_last)
-        clear = Button(text="Clear log", size_hint_x=0.36, font_size=sp(16))
+        clear = WrapButton(text="Clear log", size_hint_x=None, width=HEADER_BTN_WIDTH, font_size=sp(15))
         clear.bind(on_release=self.confirm_clear)
-        ask_ai = Button(text="Ask AI", size_hint_x=0.36, font_size=sp(16))
+        ask_ai = WrapButton(text="Ask AI", size_hint_x=None, width=HEADER_BTN_WIDTH, font_size=sp(15))
         ask_ai.bind(on_release=self.ask_ai)
         header.add_widget(LeftLabel(text="Log", font_size=sp(20), padding=(dp(6), 0)))
         header.add_widget(undo)
