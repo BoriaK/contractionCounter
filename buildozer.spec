@@ -5,7 +5,7 @@ package.domain = org.example
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas
 source.exclude_dirs = .venv,bin,.buildozer
-version = 0.3
+version = 0.4
 requirements = python3,kivy==2.3.1,filetype,certifi
 android.permissions = INTERNET
 orientation = portrait
