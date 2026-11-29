@@ -8,11 +8,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from collections import namedtuple
 from datetime import datetime
 
 from kivy.app import App
 from kivy.clock import Clock
+from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.graphics import Color, Line, RoundedRectangle
 from kivy.metrics import dp, sp
@@ -25,6 +27,7 @@ from kivy.uix.popup import Popup
 from kivy.uix.recycleboxlayout import RecycleBoxLayout
 from kivy.uix.recycleview import RecycleView
 from kivy.uix.scrollview import ScrollView
+from kivy.uix.textinput import TextInput
 from kivy.utils import platform
 
 MIN_INTENSITY = 1
@@ -54,6 +57,8 @@ GEMINI_TIMEOUT_S = 60
 GEMINI_RETRIES = 4
 KEY_ENV_VAR = "GEMINI_API_KEY"
 KEY_FILE_NAME = "gemini_key.txt"
+CONSENT_FILE_NAME = "ai_consent"
+KEY_PAGE_URL = "aistudio.google.com/apikey"
 GEMINI_SYSTEM_PROMPT = (
     "You are a supportive assistant reviewing a pregnant woman's contraction log. "
     "Analyze the pattern (frequency measured start-to-start, duration, intensity on a 1-5 scale, "
@@ -253,6 +258,33 @@ def load_api_key(folders):
     return key
 
 
+def save_api_key(folder, key):
+    with open(os.path.join(folder, KEY_FILE_NAME), "w", encoding="utf-8") as f:
+        f.write(key.strip())
+
+
+def looks_like_api_key(text):
+    """A single unspaced token of plausible length, as Google API keys are."""
+    return re.fullmatch(r"[A-Za-z0-9_.\-]{30,100}", text) is not None
+
+
+def open_url(url):
+    """Open a web page in the phone's (or computer's) browser."""
+    url = url if url.startswith("http") else f"https://{url}"
+    if platform == "android":
+        try:
+            from jnius import autoclass
+
+            intent = autoclass("android.content.Intent")
+            uri = autoclass("android.net.Uri")
+            activity = autoclass("org.kivy.android.PythonActivity").mActivity
+            activity.startActivity(intent(intent.ACTION_VIEW, uri.parse(url)))
+            return
+        except Exception:
+            pass
+    webbrowser.open(url)
+
+
 def build_prompt(log, assessment):
     """The CSV log plus the app's own rule-based assessment, as the question for Gemini."""
     lines = [",".join(CSV_HEADER)]
@@ -346,11 +378,13 @@ class ContractionApp(App):
 
     def build(self):
         Window.clearcolor = (0.08, 0.08, 0.1, 1)
+        Window.softinput_mode = "below_target"  # keep the key field visible above the keyboard
         self.log = ContractionLog(os.path.join(self.user_data_dir, "contractions.csv"))
         self.start_time = None  # monotonic start
         self.start_dt = None  # wall-clock start
         self.intensity = MIN_INTENSITY
         self.alert_key = None
+        self.on_resume_hook = None  # set while the API-key dialog waits for the user's return
 
         root = BoxLayout(orientation="vertical", padding=self.BASE_PADDING, spacing=dp(10))
 
@@ -540,15 +574,16 @@ class ContractionApp(App):
         if not self.log.entries:
             self.show_ai_answer("Log at least one contraction first.")
             return
-        api_key = load_api_key([os.path.dirname(os.path.abspath(__file__)), self.user_data_dir])
+        if not os.path.exists(os.path.join(self.user_data_dir, CONSENT_FILE_NAME)):
+            self.show_consent()
+            return
+        # a key saved in the app's private storage wins over a bundled/dev one
+        api_key = load_api_key([self.user_data_dir, os.path.dirname(os.path.abspath(__file__))])
         if not api_key:
-            self.show_ai_answer(
-                f"No Gemini API key found.\n\nPut your key in a file named {KEY_FILE_NAME} next to "
-                f"the app (or in {self.user_data_dir}), or set the {KEY_ENV_VAR} environment variable."
-            )
+            self.show_key_dialog()
             return
         prompt = build_prompt(self.log, self.current_result)
-        answer_label = self.show_ai_answer("Asking Gemini...")
+        answer_label = self.show_ai_answer("Asking Gemini...", key_button=True)
 
         def worker():
             try:
@@ -559,7 +594,102 @@ class ContractionApp(App):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def show_ai_answer(self, text):
+    def show_consent(self):
+        """One-time notice that the log leaves the phone; Ask AI continues once accepted."""
+        content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(12))
+        content.add_widget(
+            LeftLabel(
+                text="Ask AI sends your contraction log to Google's Gemini service, using your own "
+                "API key, only when you press the button.\n\nThe answer is informational only and "
+                "is not medical advice. Contact your midwife or hospital if unsure.",
+                font_size=sp(17), valign="top",
+            )
+        )
+        buttons = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(12))
+        cancel = Button(text="Cancel", font_size=sp(18))
+        agree = Button(text="I agree", font_size=sp(18))
+        buttons.add_widget(cancel)
+        buttons.add_widget(agree)
+        content.add_widget(buttons)
+        popup = Popup(title="Before you continue", content=content, size_hint=(0.94, None),
+                      height=dp(360), auto_dismiss=False)
+
+        def accept(*_):
+            with open(os.path.join(self.user_data_dir, CONSENT_FILE_NAME), "w") as f:
+                f.write("1")
+            popup.dismiss()
+            self.ask_ai()
+
+        cancel.bind(on_release=popup.dismiss)
+        agree.bind(on_release=accept)
+        popup.open()
+
+    def show_key_dialog(self, *_):
+        """Guide the user to get and save their own Gemini API key (stored only on this device).
+
+        Get key -> copy it in the browser -> return to the app: the key is picked up from the
+        clipboard automatically.
+        """
+        content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
+        content.add_widget(
+            LeftLabel(
+                text="1. Tap \"Get free key\" and copy the key Google shows you.\n"
+                "2. Come back here: it is picked up automatically.\n"
+                "The key is stored only on this phone.",
+                font_size=sp(16), valign="top",
+            )
+        )
+        get_key = Button(text="Get free key", font_size=sp(18), size_hint_y=None, height=dp(52))
+        content.add_widget(get_key)
+        field_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+        field = TextInput(multiline=False, hint_text="or paste it here", font_size=sp(16),
+                          write_tab=False)
+        paste = Button(text="Paste", font_size=sp(16), size_hint_x=None, width=dp(80))
+        field_row.add_widget(field)
+        field_row.add_widget(paste)
+        content.add_widget(field_row)
+        buttons = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(12))
+        cancel = Button(text="Cancel", font_size=sp(18))
+        save = Button(text="Save", font_size=sp(18))
+        buttons.add_widget(cancel)
+        buttons.add_widget(save)
+        content.add_widget(buttons)
+        popup = Popup(title="Gemini API key", content=content, size_hint=(0.94, None),
+                      height=dp(370), auto_dismiss=False)
+
+        def store(*_):
+            key = field.text.strip()
+            if not key:
+                return
+            save_api_key(self.user_data_dir, key)
+            popup.dismiss()
+            self.ask_ai()
+
+        def from_clipboard(auto):
+            text = (Clipboard.paste() or "").strip()
+            if auto and not looks_like_api_key(text):
+                return
+            field.text = text
+            if auto:
+                store()
+
+        get_key.bind(on_release=lambda *_: open_url(KEY_PAGE_URL))
+        paste.bind(on_release=lambda *_: from_clipboard(auto=False))
+        cancel.bind(on_release=popup.dismiss)
+        save.bind(on_release=store)
+        self.on_resume_hook = lambda: from_clipboard(auto=True)
+        popup.bind(on_dismiss=lambda *_: setattr(self, "on_resume_hook", None))
+        popup.open()
+
+    def on_pause(self):
+        return True  # keep the app alive while the user fetches the key in the browser
+
+    def on_resume(self):
+        if self.on_resume_hook:
+            # the clipboard is only readable once the app has regained focus
+            Clock.schedule_once(lambda _dt: self.on_resume_hook and self.on_resume_hook(), 0.5)
+
+    def show_ai_answer(self, text, key_button=False):
         """Open a scrollable popup with the text and return its label so it can be updated."""
         content = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
         scroll = ScrollView()
@@ -570,10 +700,21 @@ class ContractionApp(App):
         )
         scroll.add_widget(label)
         content.add_widget(scroll)
-        ok = Button(text="OK", font_size=sp(20), size_hint_y=None, height=dp(48))
-        content.add_widget(ok)
+        buttons = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
+        change_key = Button(text="Change key", font_size=sp(16))
+        ok = Button(text="OK", font_size=sp(20))
+        if key_button:
+            buttons.add_widget(change_key)
+        buttons.add_widget(ok)
+        content.add_widget(buttons)
         popup = Popup(title="Gemini analysis (informational only)", content=content,
                       size_hint=(0.94, 0.8))
+
+        def change(*_):
+            popup.dismiss()
+            self.show_key_dialog()
+
+        change_key.bind(on_release=change)
         ok.bind(on_release=popup.dismiss)
         popup.open()
         return label
